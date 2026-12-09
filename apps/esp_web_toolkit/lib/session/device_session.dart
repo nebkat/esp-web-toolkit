@@ -342,10 +342,16 @@ class DeviceSession extends ChangeNotifier {
       }
       chip = detected;
       flashSize = await loader.attachFlash();
-      final device = IdfDevice(loader);
+      if (useStub) {
+        await loader.runStub();
+      }
+      final device = IdfDevice(loader, flashSize: flashSize);
       _device = device;
       _layoutAttempted = false;
       _efusesAttempted = false;
+      // Without the stub only the ESP32 can read flash to look for the table.
+      final tableOffset = await device.readPartitionTableOffset();
+      if (tableOffset != null && tableOffset != PartitionTable.defaultOffset) addLog('Partition table found at ${hex(tableOffset)}');
       for (final note in plan.attach(
         chip: detected,
         partitionTableOffset: device.partitionTableOffset,
@@ -354,9 +360,6 @@ class DeviceSession extends ChangeNotifier {
         flashSize: flashSize,
       )) {
         addLog(note, error: true);
-      }
-      if (useStub) {
-        await loader.runStub();
       }
       mac = await loader.readMac();
       if (port != null) identities[port] = PortIdentity(chip: detected, mac: macString);

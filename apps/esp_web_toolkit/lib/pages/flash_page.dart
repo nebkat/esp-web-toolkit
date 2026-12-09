@@ -328,6 +328,7 @@ class _FlashPageState extends State<FlashPage> {
     }
     if (plan.tableSizeProblem case final problem?) return session.addLog('Not flashing: $problem', error: true);
     final table = plan.stagedTableMatches ? null : plan.stagedTable;
+    final staleTable = plan.tableMoves ? plan.deviceTableOffset : null;
     final bootloader = plan.bootloaderOp;
     final app = plan.app;
     final role = plan.appRole;
@@ -386,12 +387,16 @@ class _FlashPageState extends State<FlashPage> {
         if (tableStep != null) {
           await step(tableStep, () async {
             if (table == null) return 'already matches the device, not written';
-            await device.writePartitionTable(table, force: true, flashSize: session.flashSize);
-            return 'written';
+            await device.writePartitionTable(table, force: true, flashSize: session.flashSize, declared: plan.declaredTableOffset);
+            return 'written at ${device.partitionTableOffset.hex}';
           });
         }
         if (bootloader != null) {
           await step(bootloaderStep!, () async => _describe(await device.writePartition(bootloader.partition.name, bootloader.file!.bytes, onProgress: session.reportProgress)));
+        }
+        // Erased once the bootloader is in: left there, the old table would be found first.
+        if (table != null && staleTable != null && await device.eraseStalePartitionTable(staleTable)) {
+          session.addLog('partition_table: old table at ${staleTable.hex} erased');
         }
         if (app != null) {
           await step(appStep!, () async {

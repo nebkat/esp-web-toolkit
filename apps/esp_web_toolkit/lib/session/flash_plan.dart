@@ -192,7 +192,23 @@ class FlashPlan extends ChangeNotifier {
   EspChip? get chip => _chip;
   bool get connected => _connected;
   int? get primaryBootloaderOffset => _primaryBootloaderOffset;
-  int get partitionTableOffset => _partitionTableOffset;
+
+  /// Where the device's partition table is: where it was found, else 0x8000
+  /// (and 0x8000 offline).
+  int get deviceTableOffset => _partitionTableOffset;
+
+  /// Where the partition table is once the plan is flashed: where the
+  /// bundle it came from puts it, else where the device's is.
+  int get partitionTableOffset => declaredTableOffset ?? _partitionTableOffset;
+
+  /// Where the bundle the staged table came from puts it (its manifest's
+  /// `partition_table_offset`); `null` when it says nothing, or no table is staged.
+  int? get declaredTableOffset => stagedTable == null ? null : _fileTableOffset;
+  int? _fileTableOffset;
+
+  /// The staged table goes somewhere other than where the connected
+  /// device's is, so it has to be written there.
+  bool get tableMoves => _connected && partitionTableOffset != _partitionTableOffset;
 
   PartitionTable? get deviceTable => _deviceTable;
   Map<int, AppDescription> get deviceApps => _deviceApps;
@@ -282,7 +298,15 @@ class FlashPlan extends ChangeNotifier {
   List<PartitionDifference>? get tableDifferences {
     final t = table, device = _deviceTable;
     if (t == null || device == null) return null;
-    return identical(t, device) ? const [] : comparePartitionTables(t, device);
+    final differences = identical(t, device) ? <PartitionDifference>[] : comparePartitionTables(t, device);
+    if (tableMoves && !differences.any((d) => (d.expected ?? d.actual)!.isPrimaryPartitionTable)) {
+      differences.insert(
+          0,
+          PartitionDifference('partition_table',
+              expected: PartitionDefinition.partitionTable(offset: partitionTableOffset, size: _partitionTableSize),
+              actual: PartitionDefinition.partitionTable(offset: _partitionTableOffset, size: _partitionTableSize)));
+    }
+    return differences;
   }
 
   /// The table opened from a file, whether or not it is the source in use.
@@ -311,13 +335,15 @@ class FlashPlan extends ChangeNotifier {
         null => null,
       };
 
-  /// Show [table] from a file; the use is unchanged.
-  List<String> openTableFile(PartitionTable table, {required String source}) {
+  /// Show [table] from a file; the use is unchanged. [tableOffset] is where
+  /// the file says it goes, if it does (a bundle manifest's `partition_table_offset`).
+  List<String> openTableFile(PartitionTable table, {required String source, int? tableOffset}) {
     _fileTable = table;
+    _fileTableOffset = tableOffset;
     _fileTableSource = source;
     _fileTableProblem = null;
     try {
-      table.verify(partitionTableOffset: _partitionTableOffset);
+      table.verify(partitionTableOffset: partitionTableOffset);
     } catch (e) {
       _fileTableProblem = '$e';
     }
@@ -328,9 +354,9 @@ class FlashPlan extends ChangeNotifier {
   }
 
   /// Plan on a file's table and flash it (what a bundle with a table means).
-  List<String> stageTable(PartitionTable table, {required String source}) {
+  List<String> stageTable(PartitionTable table, {required String source, int? tableOffset}) {
     _tableUse = TableUse.flash;
-    return openTableFile(table, source: source);
+    return openTableFile(table, source: source, tableOffset: tableOffset);
   }
 
   List<String> setTableSource(TableSource source) {
@@ -362,6 +388,7 @@ class FlashPlan extends ChangeNotifier {
   /// Forget the file's table and go back to the device's as reference.
   List<String> closeTableFile() {
     _fileTable = null;
+    _fileTableOffset = null;
     _fileTableSource = null;
     _fileTableProblem = null;
     _tableSource = TableSource.device;
@@ -406,10 +433,11 @@ class FlashPlan extends ChangeNotifier {
           if (!p.isPrimaryBootloader && !p.isPrimaryPartitionTable) (namesOnly ? _deviceTable?.findByName(p.name) : null) ?? p
       ];
 
-  /// The virtual bootloader row for the current chip, if known.
+  /// The virtual bootloader row for the current chip, if known: up to the
+  /// partition table it will read ([partitionTableOffset]).
   PartitionDefinition? get bootloaderRow {
     final offset = _primaryBootloaderOffset;
-    return offset == null ? null : PartitionDefinition.bootloader(offset: offset, size: _partitionTableOffset - offset);
+    return offset == null ? null : PartitionDefinition.bootloader(offset: offset, size: partitionTableOffset - offset);
   }
 
   /// Every addressable row: bootloader, then the table's partitions.
@@ -825,8 +853,10 @@ class FlashPlan extends ChangeNotifier {
     ];
     final policy = stagedTable != null && _tablePolicy != TablePolicy.update ? _tablePolicy : null;
     final match = policy != null && _tableMatch != TableMatch.exact ? _tableMatch : null;
-    if (_bundleName == null && _bundleDescription == null && _chip == null && policy == null && ops.isEmpty) return null;
-    return FlashManifest(name: _bundleName, description: _bundleDescription, chip: _chip, tablePolicy: policy, tableMatch: match, ops: ops);
+    final tableOffset = declaredTableOffset;
+    if (_bundleName == null && _bundleDescription == null && _chip == null && policy == null && tableOffset == null && ops.isEmpty) return null;
+    return FlashManifest(
+        name: _bundleName, description: _bundleDescription, chip: _chip, tablePolicy: policy, tableMatch: match, tableOffset: tableOffset, ops: ops);
   }
 
   /// The plan as a bundle by the filename convention: the table only when
@@ -857,7 +887,7 @@ class FlashPlan extends ChangeNotifier {
     if (bundle.table case final t?) {
       _tablePolicy = bundle.manifest?.tablePolicy ?? TablePolicy.update;
       _tableMatch = bundle.manifest?.tableMatch ?? TableMatch.exact;
-      notes.addAll(stageTable(t, source: '$source/${bundle.tableFile}'));
+      notes.addAll(stageTable(t, source: '$source/${bundle.tableFile}', tableOffset: bundle.declaredPartitionTableOffset));
     }
     if (bundle.bootloader case final b?) {
       if (stageBootloader((name: 'bootloader.bin', bytes: b)) case final problem?) notes.add('bootloader.bin: $problem');

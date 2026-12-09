@@ -5,6 +5,7 @@ import 'package:esptool/esptool.dart';
 import 'bundle.dart';
 import 'device.dart';
 import 'flash/differential.dart';
+import 'int_literal.dart';
 import 'nvs/nvs.dart';
 import 'partition_table.dart';
 import 'table_check.dart';
@@ -43,7 +44,7 @@ import 'table_check.dart';
 /// `clear-boot`. The table, bootloader and app are files, never ops. The
 /// same ZIP is what the python single-use executables consume.
 class FlashManifest {
-  const FlashManifest({this.name, this.description, this.chip, this.tablePolicy, this.tableMatch, this.ops = const []});
+  const FlashManifest({this.name, this.description, this.chip, this.tablePolicy, this.tableMatch, this.tableOffset, this.ops = const []});
 
   final String? name;
   final String? description;
@@ -59,6 +60,10 @@ class FlashManifest {
   /// Which differences from the device's table matter; `null` means
   /// [TableMatch.exact].
   final TableMatch? tableMatch;
+
+  /// Where the bundle's table goes (`partition_table_offset`, `"0x10000"` or
+  /// a number); `null` leaves it where the device's table is.
+  final int? tableOffset;
 
   /// Run after the file operations.
   final List<FlashStep> ops;
@@ -87,7 +92,26 @@ class FlashManifest {
     } on IdfToolException catch (e) {
       throw IdfToolException('manifest.json: "tableMatch": ${e.message}');
     }
-    return FlashManifest(name: name as String?, description: json['description'] as String?, chip: chip, tablePolicy: tablePolicy, tableMatch: tableMatch, ops: _ops(json));
+    return FlashManifest(
+        name: name as String?,
+        description: json['description'] as String?,
+        chip: chip,
+        tablePolicy: tablePolicy,
+        tableMatch: tableMatch,
+        tableOffset: json['partition_table_offset'] == null ? null : _tableOffset(json['partition_table_offset']),
+        ops: _ops(json));
+  }
+
+  static int _tableOffset(Object? value) {
+    final offset = switch (value) {
+      int v => v,
+      String v => tryParseIntLiteral(v),
+      _ => null,
+    };
+    if (offset == null || offset <= 0 || offset % 0x1000 != 0) {
+      throw IdfToolException('manifest.json: "partition_table_offset" must be a flash offset on a sector boundary, e.g. "0x10000"');
+    }
+    return offset;
   }
 
   static List<FlashStep> _ops(Map<String, dynamic> json) {
@@ -113,6 +137,7 @@ class FlashManifest {
         if (chip != null) 'chip': chip!.name.toLowerCase().replaceAll('-', ''),
         if (tablePolicy != null) 'table': tablePolicy!.keyword,
         if (tableMatch != null) 'tableMatch': tableMatch!.keyword,
+        if (tableOffset != null) 'partition_table_offset': hex(tableOffset!),
         if (ops.isNotEmpty) 'ops': [for (final s in ops) s.toJson()],
       };
 }
@@ -416,6 +441,32 @@ class FlashBundle {
   }
 
   Uint8List file(String name) => files[name] ?? (throw IdfToolException("File '$name' is not in the bundle"));
+
+  /// This bundle with its CSV table laid out for where it will go on
+  /// [device] ([IdfDevice.partitionTableOffsetFor]), when [fromZip] laid it
+  /// out for somewhere else.
+  FlashBundle forDevice(IdfDevice device) {
+    final tableFile = contents.tableFile;
+    if (tableFile == null) return this;
+    final offset = device.partitionTableOffsetFor(declared: contents.declaredPartitionTableOffset);
+    final bytes = file(tableFile);
+    if (offset == contents.partitionTableOffset || PartitionTable.isBinary(bytes)) return this;
+    final table = parsePartitionTable(bytes,
+        source: tableFile, partitionTableOffset: offset, primaryBootloaderOffset: device.primaryBootloaderOffset);
+    return FlashBundle(
+        name: name, description: description, chip: chip, steps: steps, contents: contents.withTable(table, offset), files: files);
+  }
+}
+
+/// Check [bundle] ([FlashBundle.forDevice]) against [device]'s table, and
+/// against where the bundle puts the table (see [checkBundle]).
+Future<BundleCheck> checkBundleOnDevice(IdfDevice device, FlashBundle bundle, {int? flashSize}) async {
+  bundle = bundle.forDevice(device);
+  final deviceTable = await readDeviceTable(device);
+  return checkBundle(bundle, deviceTable,
+      flashSize: flashSize,
+      deviceTableOffset: deviceTable == null ? null : device.partitionTableReadOffset,
+      tableOffset: device.partitionTableOffsetFor(declared: bundle.contents.declaredPartitionTableOffset));
 }
 
 /// Progress of a [runFlashBundle]: which step is running (0-based) and the
@@ -436,6 +487,11 @@ typedef FlashStepCallback = void Function(int index, FlashStep step);
 /// that is kept, is not written. With the device's [flashSize] (from
 /// `EspLoader.attachFlash`), a table that doesn't fit in it stops it too.
 ///
+/// The table goes where the manifest's `partition_table_offset` says, else
+/// where the device's table is; a bundle that moves it writes its table
+/// there even when the layout matches ([BundleCheck.tableMoves]), and the
+/// old table is erased once the bundle's bootloader, if it has one, is in.
+///
 /// [nvsKeys] decrypt and re-encrypt the partition for `set-nvs` steps on an
 /// encrypted NVS partition. Keys never come from the bundle itself.
 Future<void> runFlashBundle(
@@ -452,13 +508,23 @@ Future<void> runFlashBundle(
   if (bundle.chip != null && device.chip != bundle.chip) {
     throw IdfToolException('This bundle is for ${bundle.chip!.name}, but the connected device is a ${device.chip.name}');
   }
-  final check = checkBundle(bundle, await readDeviceTable(device), flashSize: flashSize);
+  bundle = bundle.forDevice(device);
+  final check = await checkBundleOnDevice(device, bundle, flashSize: flashSize);
   if (check.blocker case final blocker?) throw IdfToolException(blocker);
   final choice = check.automaticChoice ?? await chooseTable?.call(check);
   if (choice == null || (choice == TableChoice.keep && check.tableChanges && !check.canKeepLayout)) {
     throw IdfToolException("The device's partition layout differs and updating it was not agreed");
   }
   final table = check.table ?? check.deviceTable;
+  final declared = bundle.contents.declaredPartitionTableOffset;
+  // Erased once nothing left to write could still need it: after the bootloader, if the bundle has one.
+  final staleTable = check.tableMoves ? check.deviceTableOffset : null;
+  Future<void> eraseStaleTable() async {
+    if (staleTable != null && await device.eraseStalePartitionTable(staleTable)) {
+      log?.call('old partition table at ${hex(staleTable)} erased');
+    }
+  }
+
   for (final step in bundle.steps) {
     switch (step) {
       case FactoryStep(:final file) || OtaStep(:final file):
@@ -485,20 +551,25 @@ Future<void> runFlashBundle(
         final r = await device.ota(bundle.file(file), strategy: strategy, onProgress: onProgress);
         log?.call('${r.partition.name}: ${outcome(r.outcome)}; boot slot switched');
       case WriteTableStep(:final file):
+        final bootloader = bundle.contents.bootloader;
         final table = parsePartitionTable(bundle.file(file),
-            source: file, partitionTableOffset: device.partitionTableOffset, primaryBootloaderOffset: device.primaryBootloaderOffset);
+            source: file,
+            partitionTableOffset: device.partitionTableOffsetFor(declared: declared),
+            primaryBootloaderOffset: device.primaryBootloaderOffset);
         if (check.tableMatches) {
           log?.call('partition table already matches; not written');
         } else if (choice == TableChoice.keep) {
           log?.call("partition table differs outside this update's partitions; the device's is kept");
         } else {
-          await device.writePartitionTable(table, flashSize: flashSize);
-          log?.call('partition table written');
+          await device.writePartitionTable(table, flashSize: flashSize, declared: declared);
+          log?.call('partition table written at ${hex(device.partitionTableOffset)}');
+          if (bootloader == null) await eraseStaleTable();
         }
       case WriteBootloaderStep(:final file):
         final entry = (await device.resolver()).bootloaderEntry ??
             (throw IdfToolException('The bootloader offset of ${device.chip.name} is not known'));
         log?.call('bootloader: ${outcome(await device.writePartition(entry.name, bundle.file(file), strategy: strategy, onProgress: onProgress))}');
+        await eraseStaleTable();
       case WritePartitionStep(:final partition, :final file):
         log?.call('$partition: ${outcome(await device.writePartition(partition, bundle.file(file), strategy: strategy, onProgress: onProgress))}');
       case EraseStep(:final partition):

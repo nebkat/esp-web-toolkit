@@ -2,6 +2,12 @@
 
 Each version is published at `https://nebkat.github.io/esp-web-toolkit/vX.Y.Z/`.
 
+## Unreleased
+
+- The partition table is read where one is found in the first 128 KiB of flash, so a device or flash image built with a moved table (`CONFIG_PARTITION_TABLE_OFFSET`) is read where it is rather than at 0x8000. A copy of a table kept inside its own layout isn't taken for it. A table written to a device without one still goes at 0x8000.
+- A bundle's `manifest.json` says where its table goes with `partition_table_offset` (`"0x10000"`). A table that moves is written even where its layout matches, and the old one is erased once the bootloader is in, so it isn't found first.
+- A bundle manifest's `tableMatch` is `partition_table_match`, to match. `tableMatch` is no longer read.
+
 ## 0.6.5 — 2026-10-23
 
 - Flash page: the planned operations tick off as they flash, with a Stop button while it runs, and the plan is kept afterwards to flash the next device the same way. The second confirmation is gone.

@@ -199,7 +199,7 @@ class _OneClickPageState extends State<OneClickPage> {
     _checkStarted = true;
     final check = await session.runDevice(
         'Check the device',
-        (device) async => checkBundle(bundle, await readDeviceTable(device), flashSize: session.flashSize));
+        (device) => checkBundleOnDevice(device, bundle, flashSize: session.flashSize));
     if (mounted && identical(bundle, _bundle)) setState(() => _check = check);
   }
 
@@ -501,7 +501,7 @@ class _OneClickPageState extends State<OneClickPage> {
       WriteTableStep(:final file, :final policy) => (
           icon: _check?.tableMatches ?? false ? Icons.check : Icons.table_chart,
           name: 'partition_table',
-          detail: PartitionTable.defaultOffset.hex,
+          detail: (_check?.tableOffset ?? bundle.contents.declaredPartitionTableOffset ?? PartitionTable.defaultOffset).hex,
           summary: switch ((_check, policy)) {
             (null, TablePolicy.update) => "Update the partition layout from $file, if the device's differs",
             (null, TablePolicy.ask) => 'Check the partition layout against $file; ask before updating it',

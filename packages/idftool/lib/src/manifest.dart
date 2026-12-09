@@ -20,7 +20,7 @@ import 'table_check.dart';
 ///   "description": "Field update: new app, reset the channel",
 ///   "chip": "esp32s3",
 ///   "table": "ask",
-///   "tableMatch": "used",
+///   "partition_table_match": "used",
 ///   "ops": [
 ///     {"op": "set-nvs", "partition": "nvs_cfg", "set": {"cfg:channel": "string:stable"}},
 ///     {"op": "clear-boot"}
@@ -31,7 +31,7 @@ import 'table_check.dart';
 /// `table` says what to do when the bundle's `partition_table.csv` differs
 /// from the device's: `update` it (the default), `ask` the person flashing,
 /// or `require` a compatible device and never write it (see [TablePolicy]).
-/// `tableMatch` says what compatible means: the `exact` layout (the
+/// `partition_table_match` says what compatible means: the `exact` layout (the
 /// default), or only the partitions the bundle `used` (see [TableMatch]),
 /// in which case the device's own layout may be kept. A table that already
 /// matches is not written either way.
@@ -88,9 +88,9 @@ class FlashManifest {
       throw IdfToolException('manifest.json: "table": ${e.message}');
     }
     try {
-      tableMatch = json['tableMatch'] == null ? null : TableMatch.parse(json['tableMatch']);
+      tableMatch = json['partition_table_match'] == null ? null : TableMatch.parse(json['partition_table_match']);
     } on IdfToolException catch (e) {
-      throw IdfToolException('manifest.json: "tableMatch": ${e.message}');
+      throw IdfToolException('manifest.json: "partition_table_match": ${e.message}');
     }
     return FlashManifest(
         name: name as String?,
@@ -136,7 +136,7 @@ class FlashManifest {
         if (description != null) 'description': description,
         if (chip != null) 'chip': chip!.name.toLowerCase().replaceAll('-', ''),
         if (tablePolicy != null) 'table': tablePolicy!.keyword,
-        if (tableMatch != null) 'tableMatch': tableMatch!.keyword,
+        if (tableMatch != null) 'partition_table_match': tableMatch!.keyword,
         if (tableOffset != null) 'partition_table_offset': hex(tableOffset!),
         if (ops.isNotEmpty) 'ops': [for (final s in ops) s.toJson()],
       };

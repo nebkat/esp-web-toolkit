@@ -62,10 +62,10 @@ fctry,    data, nvs,     0x230000, 0x6000
 
   test('table policy parses, round-trips and reaches the table step', () {
     expect(() => FlashManifest.fromJson({'table': 'sometimes'}), throwsA(predicate((e) => '$e'.contains('"table"'))));
-    expect(() => FlashManifest.fromJson({'tableMatch': 'mostly'}), throwsA(predicate((e) => '$e'.contains('"tableMatch"'))));
-    final m = FlashManifest.fromJson({'table': 'ask', 'tableMatch': 'used'});
+    expect(() => FlashManifest.fromJson({'partition_table_match': 'mostly'}), throwsA(predicate((e) => '$e'.contains('"partition_table_match"'))));
+    final m = FlashManifest.fromJson({'table': 'ask', 'partition_table_match': 'used'});
     expect((m.tablePolicy, m.tableMatch), (TablePolicy.ask, TableMatch.used));
-    expect(m.toJson(), {'table': 'ask', 'tableMatch': 'used'});
+    expect(m.toJson(), {'table': 'ask', 'partition_table_match': 'used'});
 
     final b = bundle({'partition_table.csv': layout, 'storage.bin': Uint8List(4), 'manifest.json': jsonEncode({'table': 'require'})});
     expect((b.steps.first as WriteTableStep).policy, TablePolicy.require);
@@ -99,26 +99,26 @@ fctry,    data, nvs,     0x230000, 0x6000
     final exact = check(writesStorage, {'table': 'ask'});
     expect((exact.needsApproval, exact.canKeepLayout), (true, false));
 
-    final ask = check(writesStorage, {'table': 'ask', 'tableMatch': 'used'});
+    final ask = check(writesStorage, {'table': 'ask', 'partition_table_match': 'used'});
     expect((ask.needsApproval, ask.canKeepLayout, ask.automaticChoice, ask.blocker), (true, true, null, null));
 
     // require: exact refuses; used keeps the device's layout without asking.
     expect(check(writesStorage, {'table': 'require'}).blocker, isNotNull);
-    final require = check(writesStorage, {'table': 'require', 'tableMatch': 'used'});
+    final require = check(writesStorage, {'table': 'require', 'partition_table_match': 'used'});
     expect((require.blocker, require.automaticChoice), (null, TableChoice.keep));
 
     // update still writes it.
-    expect(check(writesStorage, {'table': 'update', 'tableMatch': 'used'}).automaticChoice, TableChoice.update);
+    expect(check(writesStorage, {'table': 'update', 'partition_table_match': 'used'}).automaticChoice, TableChoice.update);
 
     // Using the partition that differs takes keeping off the table.
-    final writesNvs = check({'nvs.bin': Uint8List(4)}, {'table': 'require', 'tableMatch': 'used'});
+    final writesNvs = check({'nvs.bin': Uint8List(4)}, {'table': 'require', 'partition_table_match': 'used'});
     expect(writesNvs.canKeepLayout, isFalse);
     expect(writesNvs.blocker, contains('where this update writes'));
 
     // Setting the boot slot uses that slot and otadata; a shrunk ota_1 doesn't matter.
     final smallerSlot = layout.replaceFirst('0x120000, 0x100000', '0x120000, 0x80000');
     final boots = checkBundle(
-        bundle({'partition_table.csv': smallerSlot, 'manifest.json': jsonEncode({'table': 'ask', 'tableMatch': 'used', 'ops': [{'op': 'set-boot', 'partition': 'ota_0'}]})}), device);
+        bundle({'partition_table.csv': smallerSlot, 'manifest.json': jsonEncode({'table': 'ask', 'partition_table_match': 'used', 'ops': [{'op': 'set-boot', 'partition': 'ota_0'}]})}), device);
     expect(boots.used, {'ota_0', 'otadata'});
     expect(boots.canKeepLayout, isTrue);
   });

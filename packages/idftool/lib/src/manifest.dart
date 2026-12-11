@@ -448,7 +448,8 @@ class FlashBundle {
   FlashBundle forDevice(IdfDevice device) {
     final tableFile = contents.tableFile;
     if (tableFile == null) return this;
-    final offset = device.partitionTableOffsetFor(declared: contents.declaredPartitionTableOffset);
+    final offset =
+        device.partitionTableOffsetFor(bootloader: contents.bootloader, declared: contents.declaredPartitionTableOffset).offset;
     final bytes = file(tableFile);
     if (offset == contents.partitionTableOffset || PartitionTable.isBinary(bytes)) return this;
     final table = parsePartitionTable(bytes,
@@ -466,7 +467,9 @@ Future<BundleCheck> checkBundleOnDevice(IdfDevice device, FlashBundle bundle, {i
   return checkBundle(bundle, deviceTable,
       flashSize: flashSize,
       deviceTableOffset: deviceTable == null ? null : device.partitionTableReadOffset,
-      tableOffset: device.partitionTableOffsetFor(declared: bundle.contents.declaredPartitionTableOffset));
+      tableOffset: device
+          .partitionTableOffsetFor(bootloader: bundle.contents.bootloader, declared: bundle.contents.declaredPartitionTableOffset)
+          .offset);
 }
 
 /// Progress of a [runFlashBundle]: which step is running (0-based) and the
@@ -488,9 +491,12 @@ typedef FlashStepCallback = void Function(int index, FlashStep step);
 /// `EspLoader.attachFlash`), a table that doesn't fit in it stops it too.
 ///
 /// The table goes where the manifest's `partition_table_offset` says, else
-/// where the device's table is; a bundle that moves it writes its table
-/// there even when the layout matches ([BundleCheck.tableMoves]), and the
-/// old table is erased once the bundle's bootloader, if it has one, is in.
+/// where the bundle's `bootloader.bin` records it, else where the device's
+/// bootloader does, else where the device's table is; a bundle that moves it
+/// writes its table there even when the layout matches
+/// ([BundleCheck.tableMoves]), and the old table is erased once the bundle's
+/// bootloader, if it has one, is in. A table placed away from where the
+/// bootloader records it is refused unless [force].
 ///
 /// [nvsKeys] decrypt and re-encrypt the partition for `set-nvs` steps on an
 /// encrypted NVS partition. Keys never come from the bundle itself.
@@ -504,6 +510,7 @@ Future<void> runFlashBundle(
   void Function(String message)? log,
   Future<TableChoice?> Function(BundleCheck check)? chooseTable,
   int? flashSize,
+  bool force = false,
 }) async {
   if (bundle.chip != null && device.chip != bundle.chip) {
     throw IdfToolException('This bundle is for ${bundle.chip!.name}, but the connected device is a ${device.chip.name}');
@@ -517,6 +524,9 @@ Future<void> runFlashBundle(
   }
   final table = check.table ?? check.deviceTable;
   final declared = bundle.contents.declaredPartitionTableOffset;
+  final bootloader = bundle.contents.bootloader;
+  // A table placed away from where its bootloader records it is refused before anything is written.
+  if (bundle.contents.table != null) device.partitionTableOffsetFor(bootloader: bootloader, declared: declared, writing: true, force: force);
   // Erased once nothing left to write could still need it: after the bootloader, if the bundle has one.
   final staleTable = check.tableMoves ? check.deviceTableOffset : null;
   Future<void> eraseStaleTable() async {
@@ -551,17 +561,16 @@ Future<void> runFlashBundle(
         final r = await device.ota(bundle.file(file), strategy: strategy, onProgress: onProgress);
         log?.call('${r.partition.name}: ${outcome(r.outcome)}; boot slot switched');
       case WriteTableStep(:final file):
-        final bootloader = bundle.contents.bootloader;
         final table = parsePartitionTable(bundle.file(file),
             source: file,
-            partitionTableOffset: device.partitionTableOffsetFor(declared: declared),
+            partitionTableOffset: device.partitionTableOffsetFor(bootloader: bootloader, declared: declared).offset,
             primaryBootloaderOffset: device.primaryBootloaderOffset);
         if (check.tableMatches) {
           log?.call('partition table already matches; not written');
         } else if (choice == TableChoice.keep) {
           log?.call("partition table differs outside this update's partitions; the device's is kept");
         } else {
-          await device.writePartitionTable(table, flashSize: flashSize, declared: declared);
+          await device.writePartitionTable(table, flashSize: flashSize, declared: declared, bootloader: bootloader, force: force);
           log?.call('partition table written at ${hex(device.partitionTableOffset)}');
           if (bootloader == null) await eraseStaleTable();
         }

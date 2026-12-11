@@ -61,8 +61,9 @@ class Inspected {
 }
 
 /// Work out what [file] is and describe it. Nothing here needs a device;
-/// the partition table is where a bundle's manifest puts it, else at its
-/// default offset; an image's is where one is found in its first 128 KiB.
+/// the partition table is where a bundle's manifest puts it, else where its
+/// bootloader records it, else at its default offset; an image's is where
+/// its bootloader records it, else where one is found in its first 128 KiB.
 Future<Inspected> inspectFile(PickedFile file) async {
   final bytes = file.bytes;
   const tableSize = PartitionTable.size;
@@ -73,7 +74,9 @@ Future<Inspected> inspectFile(PickedFile file) async {
     if (csv != null) {
       final manifest = archive.find(FlashManifest.fileName)?.readBytes();
       final declared = manifest == null ? null : FlashManifest.fromJson(jsonDecode(utf8.decode(manifest)) as Map<String, dynamic>).tableOffset;
-      final tableOffset = declared ?? PartitionTable.defaultOffset;
+      final bootloader = archive.find('bootloader.bin')?.readBytes();
+      final recorded = bootloader == null ? null : partitionTableOffsetOfBootloader(bootloader);
+      final tableOffset = declared ?? recorded ?? PartitionTable.defaultOffset;
       final table = parsePartitionTableCsv(PartitionTable.decodeCsv(csv.readBytes()!), source: '${file.name}/partition_table.csv', partitionTableOffset: tableOffset);
       Future<Uint8List> read(int offset, int length) async {
         final p = table.where((p) => p.offset == offset).firstOrNull;
@@ -91,7 +94,8 @@ Future<Inspected> inspectFile(PickedFile file) async {
         kind: FileKind.bundle,
         file: file,
         summary: '${bins.length} partition image${bins.length == 1 ? '' : 's'}: ${bins.join(', ')}'
-            '${declared == null ? '' : '; its manifest puts the partition table at ${declared.hex}'}',
+            '${declared == null ? '' : '; its manifest puts the partition table at ${declared.hex}'}'
+            '${recorded == null ? '' : '; its bootloader reads the partition table at ${recorded.hex} ($recordedTableOffsetNote)'}',
         report: await formatTableWithApps(table, read),
         table: table,
         archive: archive,
@@ -158,9 +162,16 @@ Future<Inspected> inspectFile(PickedFile file) async {
     );
   }
 
-  // A flash image: one with a table in its first 128 KiB.
+  // A flash image: one with a table where its bootloader records it, else in its first 128 KiB.
   final chip = _bootloaderChip(bytes);
-  final tableOffset = await findPartitionTableInImage(bytes);
+  int? recorded;
+  String? recordProblem;
+  try {
+    recorded = partitionTableOffsetOfImage(bytes);
+  } on IdfToolException catch (e) {
+    recordProblem = e.message;
+  }
+  final tableOffset = recorded ?? await findPartitionTableInImage(bytes);
   if (tableOffset != null) {
     PartitionTable? table;
     try {
@@ -177,21 +188,24 @@ Future<Inspected> inspectFile(PickedFile file) async {
 
       final report = StringBuffer();
       if (chip != null) {
-        final bl = ImageMetadata.fromBytes(Uint8List.sublistView(bytes, chip.bootloaderFlashOffset, tableOffset));
+        final blBytes = Uint8List.sublistView(bytes, chip.bootloaderFlashOffset, tableOffset);
+        final bl = ImageMetadata.fromBytes(blBytes);
         report
           ..writeln('Bootloader at ${chip.bootloaderFlashOffset.hex}:')
-          ..writeln(formatImageInfo(bl).split('\n').map((l) => '  $l').join('\n'))
+          ..writeln(formatImageInfo(bl, bytes: blBytes).split('\n').map((l) => '  $l').join('\n'))
           ..writeln();
       } else {
         report.writeln('No bootloader recognised at ${bootloaderOffsets.map((o) => o.hex).join(' or ')}.\n');
       }
-      report.writeln('Partition table at ${tableOffset.hex}:\n');
+      if (recordProblem != null) report.writeln('Warning: $recordProblem; looked for the partition table instead\n');
+      report.writeln('Partition table at ${tableOffset.hex}${recorded == null ? '' : ', where the bootloader records it ($recordedTableOffsetNote)'}:\n');
       report.write(await formatTableWithApps(table, read));
       return Inspected(
         kind: FileKind.flashImage,
         file: file,
         summary: '${bytes.length.bytesString}, ${table.length} partitions${chip == null ? '' : ', ${chip.name} bootloader'}'
-            '${tableOffset == PartitionTable.defaultOffset ? '' : ', partition table at ${tableOffset.hex}'}',
+            '${tableOffset == PartitionTable.defaultOffset ? '' : ', partition table at ${tableOffset.hex}'}'
+            '${recorded == null ? '' : ' ($recordedTableOffsetNote)'}',
         report: report.toString(),
         table: table,
         bootloader: chip,
@@ -203,13 +217,17 @@ Future<Inspected> inspectFile(PickedFile file) async {
   if (bytes.isNotEmpty && bytes[0] == ImageHeader.magic) {
     final image = ImageMetadata.fromBytes(bytes);
     final app = image.appDescription;
+    final description = app == null ? BootloaderDescription.fromImageOrNull(bytes) : null;
+    final reads = (description?.partitionTableOffset ?? 0) == 0
+        ? ''
+        : ', reads the partition table at ${description!.partitionTableOffset.hex} ($recordedTableOffsetNote)';
     return Inspected(
       kind: app == null ? FileKind.bootloaderImage : FileKind.appImage,
       file: file,
       summary: app == null
-          ? '${image.header.chipId?.name ?? 'unknown chip'}, ${image.segments.length} segments, ${bytes.length.bytesString}'
+          ? '${image.header.chipId?.name ?? 'unknown chip'}, ${image.segments.length} segments, ${bytes.length.bytesString}$reads'
           : '${app.projectName} ${app.version} for ${image.header.chipId?.name ?? 'unknown chip'}, IDF ${app.idfVersion}, ${bytes.length.bytesString}',
-      report: formatImageInfo(image),
+      report: formatImageInfo(image, bytes: bytes),
     );
   }
 

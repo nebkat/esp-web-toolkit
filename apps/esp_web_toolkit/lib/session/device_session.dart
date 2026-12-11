@@ -345,13 +345,22 @@ class DeviceSession extends ChangeNotifier {
       if (useStub) {
         await loader.runStub();
       }
-      final device = IdfDevice(loader, flashSize: flashSize);
+      final device = IdfDevice(loader, flashSize: flashSize, warn: (message) => addLog(message, error: true));
       _device = device;
       _layoutAttempted = false;
       _efusesAttempted = false;
-      // Without the stub only the ESP32 can read flash to look for the table.
-      final tableOffset = await device.readPartitionTableOffset();
-      if (tableOffset != null && tableOffset != PartitionTable.defaultOffset) addLog('Partition table found at ${hex(tableOffset)}');
+      // The bootloader may say where the partition table is (espressif/esp-idf#19102); without the stub only the
+      // ESP32 can read flash to look for it.
+      try {
+        final tableOffset = await device.readPartitionTableOffset();
+        if (device.recordedPartitionTableOffset case final recorded?) {
+          addLog('The bootloader reads the partition table at ${hex(recorded)} ($recordedTableOffsetNote)');
+        } else if (tableOffset != null && tableOffset != PartitionTable.defaultOffset) {
+          addLog('Partition table found at ${hex(tableOffset)}');
+        }
+      } on IdfToolException catch (e) {
+        addLog('$e', error: true);
+      }
       for (final note in plan.attach(
         chip: detected,
         partitionTableOffset: device.partitionTableOffset,

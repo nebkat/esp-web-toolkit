@@ -95,6 +95,40 @@ void main() {
     expect(blank.table, isNull);
   });
 
+  test('flash image whose bootloader records the table', () async {
+    // An ESP32-S3 bootloader whose description records the table at 0x10000, and a stale table at 0x8000 below it.
+    final bootloader = Uint8List(0x130);
+    final view = ByteData.sublistView(bootloader);
+    bootloader[0] = ImageHeader.magic;
+    bootloader[1] = 1;
+    view.setUint16(12, EspChip.esp32s3.imageChipId, Endian.little);
+    view.setUint32(ImageHeader.size + 4, 0x100, Endian.little);
+    bootloader[BootloaderDescription.imageOffset] = BootloaderDescription.magic;
+    view.setUint32(BootloaderDescription.imageOffset + 64, 0x10000, Endian.little);
+    var checksum = ImageMetadata.checksumMagic;
+    for (final b in Uint8List.sublistView(bootloader, ImageHeader.size + 8, ImageHeader.size + 8 + 0x100)) {
+      checksum ^= b;
+    }
+    bootloader[bootloader.length - 1] = checksum;
+    const layout = 'nvs, data, nvs, , 0x6000\nfactory, app, factory, , 1M\n';
+    final table = PartitionTable.fromCsv(layout, partitionTableOffset: 0x10000);
+    final stale = PartitionTable.fromCsv('nvs, data, nvs, 0x9000, 0x6000\nfactory, app, factory, 0x20000, 1M\n');
+    final image = Uint8List(0x20000)..fillRange(0, 0x20000, 0xFF);
+    image.setRange(0, bootloader.length, bootloader);
+    image.setRange(0x8000, 0x8000 + stale.toBinary().length, stale.toBinary());
+    image.setRange(0x10000, 0x10000 + table.toBinary().length, table.toBinary());
+
+    final i = await inspect('flash.bin', image);
+    expect(i.kind, FileKind.flashImage);
+    expect(i.table!.findByName('nvs')!.offset, 0x11000);
+    expect(i.summary, contains('partition table at 0x10000 ($recordedTableOffsetNote)'));
+    expect(i.report, contains('Partition table:  0x10000'));
+
+    final b = await inspect('bootloader.bin', bootloader);
+    expect(b.kind, FileKind.bootloaderImage);
+    expect(b.summary, contains('reads the partition table at 0x10000'));
+  });
+
   test('unknown bytes', () async {
     final i = await inspect('junk.bin', Uint8List.fromList([1, 2, 3, 4, 5]));
     expect(i.kind, FileKind.unknown);

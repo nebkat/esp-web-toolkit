@@ -24,6 +24,7 @@ import 'device.dart';
 import 'manifest.dart';
 import 'partition_table.dart';
 import 'partition_table_files.dart';
+import 'table_offset.dart';
 
 
 /// Marks a role file rather than a partition name.
@@ -45,6 +46,7 @@ class BundleContents {
     List<String>? ignored,
     Map<String, Uint8List>? files,
     this.partitionTableOffset = PartitionTable.defaultOffset,
+    this.recordedPartitionTableOffset,
   })  : partitions = partitions ?? {},
         ignored = ignored ?? [],
         files = files ?? {};
@@ -56,8 +58,12 @@ class BundleContents {
   final String? tableFile;
   final Uint8List? bootloader;
 
+  /// Where [bootloader] records the partition table; `null` without one, or
+  /// when it records none.
+  final int? recordedPartitionTableOffset;
+
   /// The offset a CSV [table] was laid out for: [declaredPartitionTableOffset],
-  /// else the one [readBundle] was given.
+  /// else [recordedPartitionTableOffset], else the one [readBundle] was given.
   final int partitionTableOffset;
 
   /// Where the manifest says the [table] goes (`partition_table_offset`); `null`
@@ -89,6 +95,7 @@ class BundleContents {
         ignored: ignored,
         files: files,
         partitionTableOffset: partitionTableOffset,
+        recordedPartitionTableOffset: recordedPartitionTableOffset,
       );
 
   bool get isEmpty => table == null && bootloader == null && factoryApp == null && otaApp == null && partitions.isEmpty;
@@ -102,7 +109,8 @@ class BundleContents {
 /// bad ZIP, both role files at once, or an unknown `@` file.
 ///
 /// A CSV table is laid out for where the manifest's `partition_table_offset`
-/// says, else for [partitionTableOffset] (the device's).
+/// says, else where the bundle's `bootloader.bin` records the table, else
+/// for [partitionTableOffset] (the device's).
 BundleContents readBundle(
   Uint8List zip, {
   int partitionTableOffset = PartitionTable.defaultOffset,
@@ -158,7 +166,8 @@ BundleContents readBundle(
   if (factoryApp != null && otaApp != null) {
     throw IdfToolException('A bundle cannot carry both ${bundleRolePrefix}factory.bin and ${bundleRolePrefix}ota.bin');
   }
-  final tableOffset = (tableBytes == null ? null : manifest?.tableOffset) ?? partitionTableOffset;
+  final recorded = bootloader == null ? null : partitionTableOffsetOfBootloader(bootloader);
+  final tableOffset = (tableBytes == null ? null : manifest?.tableOffset) ?? recorded ?? partitionTableOffset;
   if (tableBytes != null) {
     table = PartitionTable.isBinary(tableBytes)
         ? PartitionTable.fromBinary(tableBytes)
@@ -176,6 +185,7 @@ BundleContents readBundle(
     ignored: ignored,
     files: files,
     partitionTableOffset: tableOffset,
+    recordedPartitionTableOffset: recorded,
   );
 }
 

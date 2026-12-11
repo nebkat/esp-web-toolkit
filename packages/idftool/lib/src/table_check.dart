@@ -155,8 +155,9 @@ class BundleCheck {
   final String? sizeProblem;
 
   /// Where the table is once the bundle is flashed: where its manifest's
-  /// `partition_table_offset` puts it, else where the device's is. `null`
-  /// when not known.
+  /// `partition_table_offset` puts it, else where its `bootloader.bin`
+  /// records it, else where the device's bootloader does, else where the
+  /// device's table is. `null` when not known.
   final int? tableOffset;
 
   /// Where the device's table is now; `null` when not known.

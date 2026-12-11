@@ -501,7 +501,7 @@ class _OneClickPageState extends State<OneClickPage> {
       WriteTableStep(:final file, :final policy) => (
           icon: _check?.tableMatches ?? false ? Icons.check : Icons.table_chart,
           name: 'partition_table',
-          detail: (_check?.tableOffset ?? bundle.contents.declaredPartitionTableOffset ?? PartitionTable.defaultOffset).hex,
+          detail: (_check?.tableOffset ?? bundle.contents.declaredPartitionTableOffset ?? bundle.contents.recordedPartitionTableOffset ?? PartitionTable.defaultOffset).hex,
           summary: switch ((_check, policy)) {
             (null, TablePolicy.update) => "Update the partition layout from $file, if the device's differs",
             (null, TablePolicy.ask) => 'Check the partition layout against $file; ask before updating it',

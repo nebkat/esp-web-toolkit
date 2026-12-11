@@ -30,7 +30,8 @@ typedef ProgressCallback = void Function(String label, int done, int total);
 /// original ESP32).
 ///
 /// The partition table is read where an explicit offset says, else where
-/// one is found in the first 128 KiB of flash (see `table_offset.dart`);
+/// the device's bootloader records it, else where one is found in the first
+/// 128 KiB of flash (see `table_offset.dart`);
 /// [readPartitionTableOffset] looks for it, and the first read of the table
 /// does so if nothing has yet. A table written to a device without one goes
 /// at [PartitionTable.defaultOffset]. The table is read
@@ -39,13 +40,16 @@ typedef ProgressCallback = void Function(String label, int done, int total);
 /// flashed, or a bundle's).
 class IdfDevice {
   /// [partitionTableOffset] says where the table is instead of looking for
-  /// it (python idftool's `--partition-table-offset`).
+  /// it (python idftool's `--partition-table-offset`). [warn] hears about a
+  /// table read away from where the bootloader records it, or written there
+  /// by force.
   IdfDevice(
     this.loader, {
     int? partitionTableOffset,
     this.partitionTableSize = PartitionTable.size,
     int? primaryBootloaderOffset,
     this.flashSize,
+    this.warn,
   })  : explicitPartitionTableOffset = partitionTableOffset,
         _partitionTableOffset = partitionTableOffset ?? PartitionTable.defaultOffset,
         primaryBootloaderOffset = primaryBootloaderOffset ?? loader.chip?.bootloaderFlashOffset;
@@ -58,12 +62,14 @@ class IdfDevice {
     int partitionTableSize = PartitionTable.size,
     int? primaryBootloaderOffset,
     int? flashSize,
+    void Function(String message)? warn,
   }) async {
     final device = IdfDevice(loader,
         partitionTableOffset: partitionTableOffset,
         partitionTableSize: partitionTableSize,
         primaryBootloaderOffset: primaryBootloaderOffset,
-        flashSize: flashSize);
+        flashSize: flashSize,
+        warn: warn);
     await device.readPartitionTableOffset();
     return device;
   }
@@ -74,47 +80,75 @@ class IdfDevice {
   /// The offset the table was asked to be at; `null` to look for it.
   final int? explicitPartitionTableOffset;
 
-  /// The flash size a table written must fit in; `null` if unknown.
+  /// The flash size a table written must fit in, and which bounds the
+  /// partition table offset a bootloader may record; `null` if unknown.
   final int? flashSize;
+
+  /// Told about a table away from where the bootloader records it.
+  final void Function(String message)? warn;
 
   /// Where the chip's ROM expects the second-stage bootloader; `null` if the
   /// chip is unknown, in which case the virtual `bootloader` entry is absent.
   final int? primaryBootloaderOffset;
 
   int _partitionTableOffset;
+  int? _recordedPartitionTableOffset;
   int? _foundPartitionTableOffset;
   EspUnsupportedCommandException? _searchFailure;
   bool _partitionTableOffsetRead = false;
 
   /// Where the partition table is, or goes on a device without one:
-  /// [explicitPartitionTableOffset], else where one was found
-  /// ([findPartitionTable]), else ESP-IDF's default. Known once
+  /// [explicitPartitionTableOffset], else where the bootloader records it,
+  /// else where one was found ([findPartitionTable]), else ESP-IDF's default. Known once
   /// [readPartitionTableOffset] has run (the first table read runs it).
   int get partitionTableOffset => _partitionTableOffset;
 
   /// Where the partition table is read from: [explicitPartitionTableOffset],
-  /// else where one was found; `null` if there is none in the first 128 KiB.
-  int? get partitionTableReadOffset => explicitPartitionTableOffset ?? _foundPartitionTableOffset;
+  /// else where the bootloader records it, else where one was found; `null`
+  /// if there is none in the first 128 KiB.
+  int? get partitionTableReadOffset =>
+      explicitPartitionTableOffset ?? _recordedPartitionTableOffset ?? _foundPartitionTableOffset;
+
+  /// Where the device's bootloader records the partition table, as last read;
+  /// `null` if it records none, or it has not been read.
+  int? get recordedPartitionTableOffset => _recordedPartitionTableOffset;
 
   PartitionTable? _table;
   PartitionResolver? _resolver;
 
   EspChip get chip => loader.chip ?? (throw IdfToolException('Loader is not connected to a chip'));
 
-  /// Look for the partition table ([findPartitionTable]) unless an explicit
-  /// offset says where it is, and return [partitionTableReadOffset]. Flash
-  /// that can't be read (the ROM loader reads it only on the ESP32) is not
-  /// looked through; reading the table then fails as the search did.
+  /// Read where the device's bootloader records the partition table, and
+  /// look for it ([findPartitionTable]) unless that or an explicit offset
+  /// says where it is; return [partitionTableReadOffset]. Flash that can't
+  /// be read (the ROM loader reads it only on the ESP32) records nothing and
+  /// is not looked through; reading the table then fails as the search did.
+  /// Throws [IdfToolException] if the bootloader records an offset that
+  /// can't be a table's.
+  // TODO: the record is experimental while espressif/esp-idf#19102 is unmerged (see table_offset.dart).
   Future<int?> readPartitionTableOffset() async {
     _partitionTableOffsetRead = true;
-    _foundPartitionTableOffset = explicitPartitionTableOffset == null ? await _findPartitionTable() : null;
-    final offset = explicitPartitionTableOffset ?? _foundPartitionTableOffset ?? PartitionTable.defaultOffset;
+    final explicit = explicitPartitionTableOffset;
+    final recorded = _recordedPartitionTableOffset = await _readRecordedPartitionTableOffset();
+    if (explicit != null) checkTableOffset(explicit, recorded, 'The partition table offset given', writing: false, warn: warn);
+    _foundPartitionTableOffset = explicit == null && recorded == null ? await _findPartitionTable() : null;
+    final offset = explicit ?? recorded ?? _foundPartitionTableOffset ?? PartitionTable.defaultOffset;
     if (offset != _partitionTableOffset) {
       _partitionTableOffset = offset;
       _table = null;
       _resolver = null;
     }
     return partitionTableReadOffset;
+  }
+
+  Future<int?> _readRecordedPartitionTableOffset() async {
+    final bootloaderOffset = primaryBootloaderOffset;
+    if (bootloaderOffset == null) return null;
+    try {
+      return await readRecordedPartitionTableOffset(loader, bootloaderOffset, flashSize: flashSize);
+    } on EspUnsupportedCommandException {
+      return null;
+    }
   }
 
   Future<int?> _findPartitionTable() async {
@@ -144,6 +178,7 @@ class IdfDevice {
       } on PartitionTableException catch (e) {
         throw IdfToolException('Partition table could not be loaded from flash at ${hex(offset)}: $e');
       }
+      checkTableRow(table, _recordedPartitionTableOffset, writing: false, warn: warn);
       usePartitionTable(table.requireNotEmpty('the device'));
     }
     return _table!;
@@ -201,11 +236,31 @@ class IdfDevice {
   }
 
   Future<WriteOutcome> _write(
-      int address, Uint8List data, WriteStrategy strategy, ProgressCallback? onProgress, String label) {
-    return writeFlashRegion(loader, address, data,
+      int address, Uint8List data, WriteStrategy strategy, ProgressCallback? onProgress, String label) async {
+    final outcome = await writeFlashRegion(loader, address, data,
         strategy: strategy,
         onProgress: ({required scanned, required written, required total}) =>
             onProgress?.call('Writing $label', written, total));
+    if (address < bootloaderDescriptionsEnd) await _bootloaderWritten();
+    return outcome;
+  }
+
+  /// A write may have replaced the bootloader, and with it where the table
+  /// is. A bootloader that records nothing leaves the offset as it was: the
+  /// table a bundle just wrote for it is where it was written.
+  Future<void> _bootloaderWritten() async {
+    final int? recorded;
+    try {
+      recorded = await _readRecordedPartitionTableOffset();
+    } on IdfToolException catch (e) {
+      warn?.call('$e');
+      return;
+    }
+    _recordedPartitionTableOffset = recorded;
+    if (recorded == null || explicitPartitionTableOffset != null || recorded == _partitionTableOffset) return;
+    _partitionTableOffset = recorded;
+    _table = null;
+    _resolver = null;
   }
 
   // --------------------------------------------------------------------------
@@ -442,19 +497,38 @@ class IdfDevice {
   // Partition table, whole-flash images, bundles
   // --------------------------------------------------------------------------
 
-  /// Where a table goes: [explicitPartitionTableOffset], else [declared] (a
-  /// bundle manifest's `partition_table_offset`), else where the device's
-  /// table is.
-  int partitionTableOffsetFor({int? declared}) => explicitPartitionTableOffset ?? declared ?? partitionTableOffset;
+  /// Where a table goes, and where the bootloader that will read it records
+  /// it ([bootloader]'s record, else the device's own bootloader's):
+  /// [explicitPartitionTableOffset], else [declared] (a bundle manifest's
+  /// `partition_table_offset`), else the record, else where the device's
+  /// table is. An offset away from the record is checked by
+  /// [checkTableOffset]: with [writing], refused unless [force].
+  ({int offset, int? recorded}) partitionTableOffsetFor(
+      {Uint8List? bootloader, int? declared, bool writing = false, bool force = false}) {
+    final recorded = (bootloader == null ? null : partitionTableOffsetOfBootloader(bootloader)) ?? _recordedPartitionTableOffset;
+    final explicit = explicitPartitionTableOffset;
+    if (explicit != null) {
+      checkTableOffset(explicit, recorded, 'The partition table offset given', writing: writing, force: force, warn: warn);
+      return (offset: explicit, recorded: recorded);
+    }
+    if (declared != null) {
+      checkTableOffset(declared, recorded, "The bundle's manifest", writing: writing, force: force, warn: warn);
+      return (offset: declared, recorded: recorded);
+    }
+    return (offset: recorded ?? partitionTableOffset, recorded: recorded);
+  }
 
-  /// Flash [table] where a bundle's [declared] offset puts it, else where the
-  /// device's table is (see [partitionTableOffsetFor]), and work against it
-  /// from then on. Fails verification unless [force]; either way this
+  /// Flash [table] where [partitionTableOffsetFor] puts it for [bootloader]
+  /// (the device's own by default) and a bundle's [declared] offset, and work
+  /// against it from then on. Fails verification, or a table placed away
+  /// from where the bootloader records it, unless [force]; either way this
   /// replaces only the map — existing partition data is not moved, resized
   /// or erased.
-  Future<void> writePartitionTable(PartitionTable table, {bool force = false, int? flashSize, int? declared}) async {
+  Future<void> writePartitionTable(PartitionTable table,
+      {bool force = false, int? flashSize, int? declared, Uint8List? bootloader}) async {
     if (!_partitionTableOffsetRead) await readPartitionTableOffset();
-    final offset = partitionTableOffsetFor(declared: declared);
+    final (:offset, :recorded) = partitionTableOffsetFor(bootloader: bootloader, declared: declared, writing: true, force: force);
+    checkTableRow(table, recorded, writing: true, force: force, warn: warn);
     try {
       table.verify(partitionTableOffset: offset);
     } on PartitionTableException catch (e) {
@@ -489,14 +563,20 @@ class IdfDevice {
 
   /// Write a whole-flash [image] (starting at address 0), after checking its
   /// bootloader targets this chip. Its partition table is where an explicit
-  /// offset says, else where one is found in its first 128 KiB
-  /// ([findPartitionTableInImage]). With [erase] the entire flash is erased first,
-  /// which makes the result reproducible but forces a full write.
+  /// offset says, else where its bootloader records it
+  /// ([partitionTableOffsetOfImage]), else where one is found in its first
+  /// 128 KiB ([findPartitionTableInImage]); one placed away from the record
+  /// is refused unless [force]. With [erase] the entire flash is erased
+  /// first, which makes the result reproducible but forces a full write.
   Future<WriteOutcome> writeImage(Uint8List image,
-      {bool erase = true, WriteStrategy strategy = WriteStrategy.differential, ProgressCallback? onProgress}) async {
+      {bool erase = true, bool force = false, WriteStrategy strategy = WriteStrategy.differential, ProgressCallback? onProgress}) async {
     if (image.isEmpty) throw IdfToolException('Image is empty');
     final bootloaderOffset = primaryBootloaderOffset ?? 0;
-    final partitionTableOffset = explicitPartitionTableOffset ??
+    final recorded = partitionTableOffsetOfImage(image);
+    final explicit = explicitPartitionTableOffset;
+    if (explicit != null) checkTableOffset(explicit, recorded, 'The partition table offset given', writing: true, force: force, warn: warn);
+    final partitionTableOffset = explicit ??
+        recorded ??
         await findPartitionTableInImage(image) ??
         (throw IdfToolException('No partition table in the first 128 KiB of the image'));
     if (image.length <= partitionTableOffset) {
@@ -516,6 +596,7 @@ class IdfDevice {
       throw IdfToolException('No partition table in the image at ${hex(partitionTableOffset)}: the flash there is erased');
     }
     final table = PartitionTable.fromBinary(tableBinary).requireNotEmpty('the image');
+    checkTableRow(table, recorded, writing: true, force: force, warn: warn);
     _partitionTableOffset = _foundPartitionTableOffset = partitionTableOffset;
     usePartitionTable(table);
     if (erase) {
@@ -546,10 +627,12 @@ class IdfDevice {
 
   /// Flash every `<partition>.bin` in a bundle ZIP, and its partition table
   /// if `partition_table.csv` is present (the bundle's table is then used to
-  /// resolve the partitions), laid out for where the device's table is
-  /// ([partitionTableOffsetFor]).
+  /// resolve the partitions), laid out for where the bundle's
+  /// `bootloader.bin` records it, else where the device's bootloader does,
+  /// else where the device's table is ([partitionTableOffsetFor]); one placed
+  /// elsewhere by its own `partition_table` row is refused unless [force].
   Future<Map<String, WriteOutcome>> writeBundle(Uint8List zip,
-      {WriteStrategy strategy = WriteStrategy.differential, ProgressCallback? onProgress}) async {
+      {bool force = false, WriteStrategy strategy = WriteStrategy.differential, ProgressCallback? onProgress}) async {
     final Archive archive;
     try {
       archive = ZipDecoder().decodeBytes(zip, verify: true);
@@ -559,12 +642,14 @@ class IdfDevice {
     if (!_partitionTableOffsetRead) await readPartitionTableOffset();
     final csv = archive.find('partition_table.csv');
     if (csv != null) {
-      final offset = partitionTableOffsetFor();
+      final (:offset, :recorded) =
+          partitionTableOffsetFor(bootloader: archive.find('bootloader.bin')?.readBytes(), writing: true, force: force);
       final table = PartitionTable.fromCsv(
         PartitionTable.decodeCsv(csv.readBytes()!),
         partitionTableOffset: offset,
         primaryBootloaderOffset: primaryBootloaderOffset,
       ).requireNotEmpty('the bundle');
+      checkTableRow(table, recorded, writing: true, force: force, warn: warn);
       _partitionTableOffset = _foundPartitionTableOffset = offset;
       usePartitionTable(table);
     }

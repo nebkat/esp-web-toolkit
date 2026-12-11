@@ -25,8 +25,9 @@ Future<void> main(List<String> args) async {
     ..argParser.addOption('partition-table-file', help: 'Partition table CSV/binary to use instead of the device\'s')
     ..argParser.addOption('partition-table-offset',
         help: 'Partition table offset (where to read the table from flash, or place it when loading from CSV). '
-            'Default: where a table is found in the first 128 KiB of flash. A table placed on a chip without one, '
-            'or laid out with no device, goes at 0x8000')
+            'Default: where the bootloader records it (experimental, espressif/esp-idf#19102), else where a table is '
+            'found in the first 128 KiB of flash. A table placed on a chip without one, or laid out with no device, '
+            'goes at 0x8000. Writing a table elsewhere than the bootloader records needs --force')
     ..argParser.addOption('partition-table-size', defaultsTo: '0x1000', help: 'Partition table size')
     ..argParser.addOption('primary-bootloader-offset', help: 'Primary bootloader offset (used when loading a CSV)')
     ..argParser.addOption('recovery-bootloader-offset', help: 'Recovery bootloader offset (used when loading a CSV)')
@@ -381,6 +382,7 @@ abstract class _Command extends Command<void> {
   int partitionTableOffsetOf(IdfDevice? device) =>
       device?.partitionTableOffset ?? explicitPartitionTableOffset ?? PartitionTable.defaultOffset;
 
+  static void warn(String message) => stderr.writeln('Warning: $message');
   int get partitionTableSize => _int(global['partition-table-size'] as String, what: 'partition table size');
   WriteStrategy get strategy => switch (global['diff'] as String) {
         'always' || 'auto' => WriteStrategy.differential,
@@ -396,10 +398,13 @@ abstract class _Command extends Command<void> {
   }
 
   /// Load `--partition-table-file` if given, laid out for [device]'s table
-  /// offset.
+  /// offset and checked against its bootloader's record.
   PartitionTable? tableFromFile(EspChip? chip, {IdfDevice? device}) {
     final path = global['partition-table-file'] as String?;
-    return path == null ? null : loadTableArg(path, chip, device: device);
+    if (path == null) return null;
+    final table = loadTableArg(path, chip, device: device);
+    checkTableRow(table, device?.recordedPartitionTableOffset, writing: false, warn: warn);
+    return table;
   }
 
   /// Connect, run [body], then reset and close.
@@ -430,7 +435,11 @@ abstract class _Command extends Command<void> {
           partitionTableOffset: explicitPartitionTableOffset,
           partitionTableSize: partitionTableSize,
           primaryBootloaderOffset: _bootloaderOffset('primary-bootloader-offset', chip),
-          flashSize: flashSize);
+          flashSize: flashSize,
+          warn: warn);
+      if (device.recordedPartitionTableOffset case final recorded?) {
+        stderr.writeln('The bootloader records the partition table at ${hex(recorded)} ($recordedTableOffsetNote)');
+      }
       final table = tableFromFile(chip, device: device);
       if (table != null) device.usePartitionTable(table);
       await body(device, flashSize);
@@ -642,7 +651,7 @@ class _WriteTable extends _Command {
   @override
   final description = 'Flash a partition table from a CSV or binary file';
   _WriteTable() {
-    argParser.addFlag('force', negatable: false, help: 'Flash even if verification fails');
+    argParser.addFlag('force', negatable: false, help: "Flash even if verification fails, or the table isn't where the bootloader records it");
   }
   @override
   Future<void> run() async {
@@ -825,12 +834,15 @@ class _WriteImage extends _Command {
   final description = 'Write a whole-flash image (erasing the whole flash first unless --no-erase)';
   _WriteImage() {
     argParser.addFlag('erase', defaultsTo: true);
+    argParser.addFlag('force', negatable: false, help: "Write the image even if its partition table isn't where its bootloader records it");
   }
   @override
   Future<void> run() => withDevice((device, _) async {
         final image = File(_arg(argResults!, 0, 'image file')).readAsBytesSync();
-        reportWrite('image',
-            await device.writeImage(image, erase: argResults!['erase'] as bool, strategy: strategy, onProgress: progress));
+        reportWrite(
+            'image',
+            await device.writeImage(image,
+                erase: argResults!['erase'] as bool, force: argResults!['force'] as bool, strategy: strategy, onProgress: progress));
       });
 }
 
@@ -843,7 +855,12 @@ class _PrintImage extends _Command {
   Future<void> run() async {
     final path = _arg(argResults!, 0, 'image file');
     final image = File(path).readAsBytesSync();
-    final partitionTableOffset = explicitPartitionTableOffset ??
+    // Where the image's bootloader records its table, unless --partition-table-offset says otherwise.
+    final recorded = partitionTableOffsetOfImage(image);
+    final explicit = explicitPartitionTableOffset;
+    if (explicit != null) checkTableOffset(explicit, recorded, '--partition-table-offset', writing: false, warn: _Command.warn);
+    final partitionTableOffset = explicit ??
+        recorded ??
         await findPartitionTableInImage(image) ??
         (throw IdfToolException("No partition table in the first 128 KiB of the image '$path'"));
     if (image.length <= partitionTableOffset) {
@@ -854,6 +871,7 @@ class _PrintImage extends _Command {
       throw IdfToolException('No partition table in the image at offset ${hex(partitionTableOffset)}: the flash there is erased');
     }
     final table = PartitionTable.fromBinary(binary).requireNotEmpty("image at offset ${hex(partitionTableOffset)}");
+    checkTableRow(table, recorded, writing: false, warn: _Command.warn);
     Future<Uint8List> read(int offset, int length) async {
       final out = Uint8List(length)..fillRange(0, length, 0xFF);
       if (offset < image.length) out.setRange(0, (length).clamp(0, image.length - offset), image, offset);
@@ -884,10 +902,13 @@ class _WriteBundle extends _Command {
   final name = 'write-bundle';
   @override
   final description = 'Flash every binary in a bundle ZIP';
+  _WriteBundle() {
+    argParser.addFlag('force', negatable: false, help: "Write the bundle's table even where its bootloader would not find it");
+  }
   @override
   Future<void> run() => withDevice((device, _) async {
         final zip = File(_arg(argResults!, 0, 'bundle file')).readAsBytesSync();
-        final outcomes = await device.writeBundle(zip, strategy: strategy, onProgress: progress);
+        final outcomes = await device.writeBundle(zip, force: argResults!['force'] as bool, strategy: strategy, onProgress: progress);
         outcomes.forEach(reportWrite);
       });
 }
@@ -902,11 +923,18 @@ class _PrintBundle extends _Command {
     final path = _arg(argResults!, 0, 'bundle file');
     final archive = ZipDecoder().decodeBytes(File(path).readAsBytesSync());
     final csv = archive.find('partition_table.csv') ?? (throw IdfToolException("Bundle '$path' has no partition_table.csv"));
-    // Laid out for where the bundle's manifest puts the table, unless --partition-table-offset says otherwise.
+    // Laid out for where the bundle's manifest puts the table, else where its bootloader records it, unless
+    // --partition-table-offset says otherwise.
     final manifest = archive.find(FlashManifest.fileName)?.readBytes();
     final declared = manifest == null ? null : FlashManifest.fromJson(jsonDecode(utf8.decode(manifest)) as Map<String, dynamic>).tableOffset;
+    final bootloader = archive.find('bootloader.bin')?.readBytes();
+    final recorded = bootloader == null ? null : partitionTableOffsetOfBootloader(bootloader);
+    final explicit = explicitPartitionTableOffset;
+    if (explicit != null) checkTableOffset(explicit, recorded, '--partition-table-offset', writing: false, warn: _Command.warn);
+    if (declared != null) checkTableOffset(declared, recorded, "The bundle's manifest", writing: false, warn: _Command.warn);
     final table = parsePartitionTableCsv(PartitionTable.decodeCsv(csv.readBytes()!),
-        source: "bundle '$path'", partitionTableOffset: explicitPartitionTableOffset ?? declared ?? PartitionTable.defaultOffset);
+        source: "bundle '$path'", partitionTableOffset: explicit ?? declared ?? recorded ?? PartitionTable.defaultOffset);
+    checkTableRow(table, recorded, writing: false, warn: _Command.warn);
     Future<Uint8List> read(int offset, int length) async {
       final p = table.where((p) => p.offset == offset).firstOrNull;
       final file = p == null ? null : archive.find('${p.name}.bin');

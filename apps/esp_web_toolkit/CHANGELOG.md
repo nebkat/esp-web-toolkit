@@ -2,7 +2,7 @@
 
 Each version is published at `https://nebkat.github.io/esp-web-toolkit/vX.Y.Z/`.
 
-## Unreleased
+## 0.8.0 — 2026-12-18
 
 - The partition table is read where the bootloader records it, in the `partition_table_offset` field ESP-IDF adds to `esp_bootloader_desc_t` ([espressif/esp-idf#19102](https://github.com/espressif/esp-idf/pull/19102)); bootloaders without it record nothing, and the table is then found as in 0.7.0. This covers the connected device, flash images and bundles on the Inspect page, and a bundle's or plan's own bootloader. A bootloader that moves the table always gets its table written where it looks, a flash that has no table to put there is refused, and so is a bundle whose manifest puts the table somewhere its bootloader doesn't record.
 
